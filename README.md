@@ -55,7 +55,6 @@ of it in its buffer, so it plays a few seconds behind the Q2:
   next, it keeps the first song's title until you pause, skip or seek.
 - **Volume** works as for AirPlay: the Q2 shows the speaker's own volume when you pick it, and the wheel
   sets it.
-- **The Q2's EQ** is left out, and **DSD** isn't sent.
 
 What can't be played on a speaker: DSD (it goes to the Q2's DAC untouched). Spotify, Internet Radio and
 Videos have their own players, which this doesn't reach.
