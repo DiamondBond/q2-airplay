@@ -95,6 +95,9 @@ type castFake struct {
 	gate    chan struct{} // the first LOAD reports PLAYING once this closes
 	fail    int           // LOADs to refuse (LOAD_FAILED) first
 	media   int
+	wmu     sync.Mutex // one write at a time on the connection
+	level   float64    // the speaker's volume
+	app     string     // the app it runs: "" none
 	streams map[string]*fakeStream
 }
 
@@ -143,21 +146,49 @@ func (f *castFake) port() int { return f.l.Addr().(*net.TCPAddr).Port }
 
 func (f *castFake) send(c net.Conn, src, ns string, v map[string]any) {
 	b, _ := json.Marshal(v)
+	f.wmu.Lock()
 	c.Write(castMsg{src, "sender-0", ns, string(b)}.encode())
+	f.wmu.Unlock()
+}
+
+// receiver is a RECEIVER_STATUS: the volume, and the app running (ours, CC1AD845, as web-1).
+func (f *castFake) receiver(req any) map[string]any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	st := map[string]any{"volume": map[string]any{"level": f.level, "muted": false}, "applications": []any{}}
+	if f.app != "" {
+		st["applications"] = []any{map[string]any{"appId": f.app, "displayName": "Default Media Receiver",
+			"namespaces": []any{map[string]any{"name": nsMedia}}, "sessionId": "sess-1", "transportId": "web-1", "statusText": ""}}
+	}
+	return map[string]any{"type": "RECEIVER_STATUS", "requestId": req, "status": st}
+}
+
+// push sends the speaker's own news on the open connection: a RECEIVER_STATUS as it stands, or a
+// MEDIA_STATUS of media session id.
+func (f *castFake) pushReceiver() {
+	f.mu.Lock()
+	c := f.conn
+	f.mu.Unlock()
+	f.send(c, "receiver-0", nsReceiver, f.receiver(0))
+}
+
+func (f *castFake) pushMedia(id int, state, reason string, ct float64) {
+	f.mu.Lock()
+	c := f.conn
+	f.mu.Unlock()
+	st := map[string]any{"mediaSessionId": id, "playerState": state, "currentTime": ct}
+	if reason != "" {
+		st["idleReason"] = reason
+	}
+	f.send(c, "web-1", nsMedia, map[string]any{"type": "MEDIA_STATUS", "requestId": 0, "status": []any{st}})
 }
 
 func (f *castFake) serve(c net.Conn) {
 	defer c.Close()
 	r := bufio.NewReader(c)
-	launched, level := false, 0.5
-	recv := func(app bool, req any) map[string]any {
-		st := map[string]any{"volume": map[string]any{"level": level, "muted": false}, "applications": []any{}}
-		if app {
-			st["applications"] = []any{map[string]any{"appId": castApp, "displayName": "Default Media Receiver",
-				"namespaces": []any{map[string]any{"name": nsMedia}}, "sessionId": "sess-1", "transportId": "web-1", "statusText": ""}}
-		}
-		return map[string]any{"type": "RECEIVER_STATUS", "requestId": req, "status": st}
-	}
+	f.mu.Lock()
+	f.app, f.level = "", 0.5
+	f.mu.Unlock()
 	for {
 		var n [4]byte
 		if _, err := io.ReadFull(r, n[:]); err != nil {
@@ -184,17 +215,23 @@ func (f *castFake) serve(c net.Conn) {
 			f.send(c, m.dst, nsHeartbeat, map[string]any{"type": "PONG"})
 		case nsReceiver + " SET_VOLUME":
 			if v, ok := body["volume"].(map[string]any)["level"].(float64); ok {
-				level = v
+				f.mu.Lock()
+				f.level = v
+				f.mu.Unlock()
 			}
-			f.send(c, "receiver-0", nsReceiver, recv(launched, req))
+			f.send(c, "receiver-0", nsReceiver, f.receiver(req))
 		case nsReceiver + " GET_STATUS":
-			f.send(c, "receiver-0", nsReceiver, recv(launched, req))
+			f.send(c, "receiver-0", nsReceiver, f.receiver(req))
 		case nsReceiver + " LAUNCH":
-			launched = true
-			f.send(c, "receiver-0", nsReceiver, recv(true, req))
+			f.mu.Lock()
+			f.app = castApp
+			f.mu.Unlock()
+			f.send(c, "receiver-0", nsReceiver, f.receiver(req))
 		case nsReceiver + " STOP":
-			launched = false
-			f.send(c, "receiver-0", nsReceiver, recv(false, req))
+			f.mu.Lock()
+			f.app = ""
+			f.mu.Unlock()
+			f.send(c, "receiver-0", nsReceiver, f.receiver(req))
 		case nsMedia + " LOAD":
 			f.mu.Lock()
 			if f.fail > 0 {
@@ -360,7 +397,7 @@ func TestCastEngine(t *testing.T) {
 		t.Fatalf("header % x", s.header)
 	}
 	e.mu.Lock()
-	_, from, _ := e.c.st.state()
+	from, _ := e.c.st.state()
 	e.mu.Unlock()
 	for i, v := range s.frames {
 		if v != uint16(from+uint32(i)) {
@@ -390,16 +427,37 @@ func TestCastEngine(t *testing.T) {
 	if m, ok := e.takeLevels(); !ok || m["Kitchen"] != 61 {
 		t.Fatalf("%v %v", m, ok)
 	}
+	// Turned down on the speaker itself: the Q2 shows it and sends nothing back; demo's echo of it
+	// is no change, the wheel's next step goes on from it.
+	time.Sleep(1100 * time.Millisecond) // past the window an answer to our own SET_VOLUME may come in
+	spk := tp.u32(offSpkSeq)
+	fake.mu.Lock()
+	fake.level = 0.10
+	fake.mu.Unlock()
+	fake.pushReceiver()
+	waitFor(t, "the speaker's level", time.Second, func() bool { return tp.u32(offSpkSeq) == spk+1 && tp.i32(offSpk) == 10 })
+	tp.set(offVolume, 10)
+	time.Sleep(400 * time.Millisecond)
+	if len(fake.sent(nsReceiver, "SET_VOLUME")) != 1 {
+		t.Fatal("the speaker's own level sent back")
+	}
+	tp.set(offVolume, 11)
+	waitFor(t, "SET_VOLUME 0.11", time.Second, func() bool { return len(fake.sent(nsReceiver, "SET_VOLUME")) == 2 })
+	if v := fake.sent(nsReceiver, "SET_VOLUME")[1].body["volume"].(map[string]any)["level"]; v != 0.11 {
+		t.Fatalf("level %v", v)
+	}
 
 	// A pause: the speaker's player stopped, the stream ended, the Q2 still muted. Play: a new LOAD
-	// on a new path from where it paused; the old path refused.
+	// on a new path from what the speaker last played (0.3 s in, as it says, and on since); the old path
+	// refused.
+	fake.pushMedia(1, "PLAYING", "", 0.3)
+	time.Sleep(100 * time.Millisecond)
 	flt.set(false)
 	waitFor(t, "STOP", 2*time.Second, func() bool { return len(fake.sent(nsMedia, "STOP")) == 1 })
 	if st := fake.sent(nsMedia, "STOP")[0]; st.body["mediaSessionId"] != 1.0 {
 		t.Fatalf("%v", st.body)
 	}
 	waitFor(t, "the stream's end", 2*time.Second, func() bool { return fake.stream(first).ended })
-	paused := tp.u32(offSeq)
 	if tp.u32(offMute) != 1 {
 		t.Fatal("a pause unmuted the Q2")
 	}
@@ -411,8 +469,8 @@ func TestCastEngine(t *testing.T) {
 		t.Fatal("the same path again")
 	}
 	waitFor(t, "frames after the pause", 3*time.Second, func() bool { return len(fake.stream(second).frames) > tapRate/4 })
-	if v := fake.stream(second).frames[0]; v != uint16(paused) {
-		t.Fatalf("resumed at %d, not %d", v, uint16(paused))
+	if d := int(fake.stream(second).frames[0] - uint16(from)); d < tapRate*3/10 || d > tapRate*11/10 { // frames count mod 65536
+		t.Fatalf("resumed %d frames into the first stream, not 0.3-1.1 s", d)
 	}
 	if resp, err := http.Get(first); err != nil || resp.StatusCode != 404 {
 		t.Fatalf("the old path: %v %v", resp, err)
@@ -431,6 +489,21 @@ func TestCastEngine(t *testing.T) {
 		}
 	}
 	waitFor(t, "the earlier stream's end", 2*time.Second, func() bool { return fake.stream(second).ended })
+
+	// The path is a token: a wrong one is refused. A second GET of the stream ends the first reader.
+	bad := third[:len(third)-5] + "x.wav"
+	if resp, err := http.Get(bad); err != nil || resp.StatusCode != 404 {
+		t.Fatalf("a wrong token: %v %v", resp, err)
+	}
+	resp, err := http.Get(third)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("%v %v", resp, err)
+	}
+	waitFor(t, "the first reader's end", 2*time.Second, func() bool { return fake.stream(third).ended })
+	if h := make([]byte, castWAVHeader); func() bool { _, err := io.ReadFull(resp.Body, h); return err != nil }() {
+		t.Fatal("no header for the second reader")
+	}
+	resp.Body.Close()
 
 	// The speaker drops the connection: the Q2 aloud at once, a dropout noted, connected again.
 	seq := tp.u32(offSpkSeq)
@@ -500,4 +573,100 @@ func TestCastFailedStart(t *testing.T) {
 	if d := e.dropouts(time.Now()); !strings.HasPrefix(d, "2 dropouts; the last, just now: Kitchen: it refused the audio") {
 		t.Fatalf("the page says %q", d)
 	}
+}
+
+// castUp plays the simulated filter on a fake Cast speaker until the Q2 is muted for it.
+func castUp(t *testing.T) (*tap, *filter, *castFake, *engine) {
+	t.Helper()
+	dir := t.TempDir()
+	tp, err := openTap(filepath.Join(dir, "q2cast"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	flt := &filter{t: tp, id: 1, stop: make(chan struct{})}
+	flt.set(true)
+	go flt.run()
+	fake := newCastFake(t)
+	close(fake.gate)
+	e := newEngine(tp, engineOptions{track: filepath.Join(dir, "track"), delayMS: func() int { return 1000 }})
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() { e.run(stop); close(done) }()
+	t.Cleanup(func() { close(stop); <-done; close(flt.stop) })
+	e.choose(&speaker{Name: "Kitchen", IP: "127.0.0.1", Port: fake.port(), Cast: true})
+	waitFor(t, "the mute", 5*time.Second, func() bool { return tp.u32(offMute) == 1 && tp.u32(offState) == castOn })
+	return tp, flt, fake, e
+}
+
+// letGo waits for the speaker let go for good: the Q2 aloud, nothing chosen, the page saying why, and
+// no new connection.
+func castLetGo(t *testing.T, tp *tap, fake *castFake, e *engine, line string) {
+	t.Helper()
+	waitFor(t, "letting go", 2*time.Second, func() bool { return tp.u32(offMute) == 0 && tp.u32(offState) == castOff && !e.active() })
+	if _, l, _ := e.state(); l != line {
+		t.Fatalf("the page says %q", l)
+	}
+	time.Sleep(3500 * time.Millisecond) // past the first retry's wait
+	fake.mu.Lock()
+	conns := fake.conns
+	fake.mu.Unlock()
+	if conns != 1 || len(fake.sent(nsReceiver, "LAUNCH")) != 1 || tp.u32(offState) != castOff {
+		t.Fatalf("connected again: %d connections", conns)
+	}
+}
+
+// TestCastSpeakerStops: paused or stopped on the speaker itself, the speaker is let go.
+func TestCastSpeakerStops(t *testing.T) {
+	for _, c := range []struct{ state, reason string }{{"PAUSED", ""}, {"IDLE", "CANCELLED"}, {"IDLE", "INTERRUPTED"}} {
+		t.Run(c.state+c.reason, func(t *testing.T) {
+			tp, _, fake, e := castUp(t)
+			fake.pushMedia(1, c.state, c.reason, 2)
+			castLetGo(t, tp, fake, e, "Kitchen stopped")
+			if d := e.dropouts(time.Now()); d != "" {
+				t.Fatalf("noted: %q", d)
+			}
+		})
+	}
+}
+
+// TestCastTaken: another app taking the speaker while it plays lets it go, never relaunched; our app
+// closed while the Q2 is paused (the receiver's idle timeout) drops the link quietly until Play.
+func TestCastTaken(t *testing.T) {
+	t.Run("playing", func(t *testing.T) {
+		tp, _, fake, e := castUp(t)
+		fake.mu.Lock()
+		fake.app = "233637DE" // YouTube
+		fake.mu.Unlock()
+		fake.pushReceiver()
+		castLetGo(t, tp, fake, e, "Another app is playing on Kitchen")
+		if len(fake.sent(nsReceiver, "STOP")) != 0 {
+			t.Fatal("the other app stopped")
+		}
+	})
+	t.Run("paused", func(t *testing.T) {
+		tp, flt, fake, e := castUp(t)
+		flt.set(false)
+		waitFor(t, "STOP", 2*time.Second, func() bool { return len(fake.sent(nsMedia, "STOP")) == 1 })
+		fake.mu.Lock()
+		fake.app = ""
+		fake.mu.Unlock()
+		fake.pushReceiver()
+		waitFor(t, "the unmute", 2*time.Second, func() bool { return tp.u32(offMute) == 0 && tp.u32(offState) != castOn })
+		time.Sleep(3500 * time.Millisecond)
+		fake.mu.Lock()
+		conns := fake.conns
+		fake.mu.Unlock()
+		if conns != 1 || !e.active() || e.dropouts(time.Now()) != "" {
+			t.Fatalf("%d connections, chosen %v, %q", conns, e.active(), e.dropouts(time.Now()))
+		}
+		flt.set(true)
+		waitFor(t, "a new LOAD at Play", 5*time.Second, func() bool { return len(fake.sent(nsMedia, "LOAD")) == 2 })
+		waitFor(t, "the mute again", 3*time.Second, func() bool { return tp.u32(offMute) == 1 && tp.u32(offState) == castOn })
+		fake.mu.Lock()
+		conns = fake.conns
+		fake.mu.Unlock()
+		if conns != 2 {
+			t.Fatalf("%d connections", conns)
+		}
+	})
 }

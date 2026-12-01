@@ -49,6 +49,8 @@ of it in its buffer, so it plays a few seconds behind the Q2:
 
 - **Pause, skip and seek:** a pause stops the speaker at once. After Play, a skip or a seek, the speaker
   starts again a few seconds later. The Delay setting is for AirPlay only.
+- **Stopping on the speaker:** pausing or stopping it on the speaker (or "Hey Google, stop") gives the
+  sound back to the Q2. So does another app casting to the speaker.
 - **A speaker with a display** shows the title, artist, album and cover. When one song runs into the
   next, it keeps the first song's title until you pause, skip or seek.
 - **Volume** works as for AirPlay: the Q2 shows the speaker's own volume when you pick it, and the wheel

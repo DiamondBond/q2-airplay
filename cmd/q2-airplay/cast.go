@@ -112,8 +112,8 @@ type engine struct {
 	troubleAt time.Time
 	troubles  int
 
-	c     *castSession // a Cast speaker's (googlecast.go)
-	loads int          // Cast LOADs made: each stream's path
+	c        *castSession // a Cast speaker's (googlecast.go)
+	castIdle bool         // its link closed while the Q2 paused: connected again at Play
 }
 
 // note records a dropout's cause for the page.
@@ -190,6 +190,7 @@ func (e *engine) choose(sp *speaker) {
 	e.retryAt = time.Time{}
 	e.compat = false
 	e.troubles, e.trouble = 0, ""
+	e.castIdle = false
 	if (e.s != nil && (sp == nil || sp.key() != e.s.sp.key())) || (e.c != nil && (sp == nil || sp.key() != e.c.sp.key())) {
 		e.end("")
 	}

@@ -2,8 +2,10 @@ package main
 
 import (
 	"bufio"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,6 +37,7 @@ const (
 	castLaunch    = 15 * time.Second // its player not started by then: lost
 	castFetch     = 10 * time.Second // a LOAD's stream not fetched by then: a failed start
 	castWrite     = time.Second      // a write to the speaker never holds the beat longer
+	castPark      = 2 * time.Minute  // paused this long: the link closed until Play, as cliairplay parks
 	castFrameMax  = 64 << 10
 	castWAVHeader = 44
 )
@@ -244,16 +247,18 @@ func (c *castConn) localIP() string {
 	return ""
 }
 
-// castStream is the WAV the speaker fetches: one path a LOAD (n), the tap from frame from on. A path
-// that isn't the current one is refused.
+// castStream is the WAV the speaker fetches: one path a LOAD, its random token tok (none: no stream),
+// the tap from frame from on. Any other path is refused, and only the latest GET of the stream reads
+// it (gen).
 type castStream struct {
 	t       *tap
 	l       net.Listener
 	mu      sync.Mutex
-	n       int
+	tok     string
 	from    uint32
 	art     string
 	fetched bool
+	gen     int
 }
 
 func serveCast(t *tap, ip string) (*castStream, error) {
@@ -276,17 +281,32 @@ func serveCast(t *tap, ip string) (*castStream, error) {
 
 func (s *castStream) port() int { return s.l.Addr().(*net.TCPAddr).Port }
 
-// set makes stream n current (0: none, the last one ends).
-func (s *castStream) set(n int, from uint32, art string) {
+// set makes a new stream current, under a new token, which it returns; "" ends it.
+func (s *castStream) set(on bool, from uint32, art string) string {
+	tok := ""
+	if on {
+		b := make([]byte, 8)
+		rand.Read(b)
+		tok = hex.EncodeToString(b)
+	}
 	s.mu.Lock()
-	s.n, s.from, s.art, s.fetched = n, from, art, false
+	s.tok, s.from, s.art, s.fetched = tok, from, art, false
+	s.gen++
 	s.mu.Unlock()
+	return tok
 }
 
-func (s *castStream) state() (n int, from uint32, fetched bool) {
+// state is where the stream starts (where its reader started), and whether the speaker fetched it.
+func (s *castStream) state() (from uint32, fetched bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.n, s.from, s.fetched
+	return s.from, s.fetched
+}
+
+func (s *castStream) current(gen int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gen == gen
 }
 
 // wavHeader is 44.1 kHz 16-bit stereo PCM with its lengths unknown (0xffffffff), as ffmpeg writes a
@@ -330,22 +350,27 @@ func (s *castStream) serve(c net.Conn) {
 	}
 	get := f[0] == "GET"
 	s.mu.Lock()
-	n, from, art := s.n, s.from, s.art
-	if n > 0 && f[1] == fmt.Sprintf("/%d.wav", n) && get {
-		if s.fetched {
-			from = s.t.head().seq
+	tok, from, art, gen := s.tok, s.from, s.art, 0
+	wav := tok != "" && f[1] == "/"+tok+".wav"
+	if wav && get {
+		// A second GET starts from what plays now; a first that comes late, from the oldest frame
+		// still safely in the ring.
+		if h := s.t.head().seq; s.fetched || int32(h-from) > tapRing-2*tapRate {
+			from = h
 			s.from = from
 		}
 		s.fetched = true
+		s.gen++ // an earlier reader ends
+		gen = s.gen
 	}
 	s.mu.Unlock()
 	switch {
-	case n > 0 && f[1] == fmt.Sprintf("/%d.wav", n):
+	case wav:
 		io.WriteString(c, "HTTP/1.0 200 OK\r\nContent-Type: audio/wav\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")
 		if get {
-			s.stream(c, n, from)
+			s.stream(c, gen, from)
 		}
-	case n > 0 && f[1] == fmt.Sprintf("/art/%d", n) && art != "":
+	case tok != "" && f[1] == "/art/"+tok && art != "":
 		b, err := readAll(art, artMax)
 		if err != nil || imageType(b) == "" {
 			io.WriteString(c, "HTTP/1.0 404 Not Found\r\nConnection: close\r\n\r\n")
@@ -362,12 +387,12 @@ func (s *castStream) serve(c net.Conn) {
 }
 
 // stream writes the tap from frame from on, in batchMS bursts as the ring fills (the radio dozes
-// between them), until stream n is no longer current, the speaker stops reading, or it falls a ring
-// behind.
-func (s *castStream) stream(c net.Conn, n int, from uint32) {
+// between them), until a newer reader or stream takes over, the speaker stops reading, or it falls a
+// ring behind.
+func (s *castStream) stream(c net.Conn, gen int, from uint32) {
 	buf := wavHeader()
 	for {
-		if cur, _, _ := s.state(); cur != n {
+		if !s.current(gen) {
 			return
 		}
 		h := s.t.head()
@@ -391,7 +416,7 @@ func (s *castStream) stream(c net.Conn, n int, from uint32) {
 }
 
 func (s *castStream) close() {
-	s.set(0, 0, "")
+	s.set(false, 0, "")
 	s.l.Close()
 }
 
@@ -405,17 +430,24 @@ type castSession struct {
 	heard     time.Time // the speaker's last message
 	pinged    time.Time
 	levelSeen bool   // its volume taken, from the first RECEIVER_STATUS
-	transport string // the Default Media Receiver's, once launched
+	launchReq int    // the LAUNCH's requestId: its answer names the player started for us
+	transport string // that player's, once launched
 	session   string
 	started   bool // a LOAD buffered or played: the Q2 muted
 	loaded    bool // a LOAD stands (not stopped)
 	loadReq   int  // its requestId
 	loadAt    time.Time
-	media     int // its mediaSessionId, once the speaker says
+	media     int    // its mediaSessionId, once the speaker says
+	from      uint32 // the frame its stream starts at
 	jumps     uint32
-	paused    uint32 // the head when a LOAD was stopped
-	volume    int32
-	ct        float64 // currentTime the speaker last said, s into the LOAD's stream
+	paused    uint32    // where to go on from at Play: what the speaker last played
+	stopped   time.Time // since when nothing stands (parked after castPark)
+	volume    int32     // the level last sent or taken
+	volReq    int       // the last SET_VOLUME's requestId
+	volAt     time.Time // and when it went
+	echo      int32     // the speaker's own rounding of volume, from its answer
+	given     time.Time // a level set on the speaker given to demo, not yet shown back
+	ct        float64   // currentTime the speaker last said, s into the LOAD's stream
 	ctAt      time.Time
 	running   bool      // PLAYING then
 	buffering time.Time // since when it says BUFFERING
@@ -430,10 +462,20 @@ func (e *engine) castBegin(now time.Time, h head) {
 	if v, ok := e.levels[sp.Name]; ok {
 		vol = v
 	}
-	e.c = &castSession{sp: sp, c: dialCast(sp.IP, sp.Port), since: now, heard: now, jumps: h.jumps, volume: int32(vol)}
+	e.c = &castSession{sp: sp, c: dialCast(sp.IP, sp.Port), since: now, heard: now, jumps: h.jumps,
+		volume: int32(vol), echo: int32(vol), stopped: now}
 	e.t.setLevel(clampVolume(vol))
 	e.t.setSpeaker(sp.Name)
 	e.status = "Connecting to " + sp.Name + "…"
+}
+
+// played is the frame the speaker plays now, as it last said.
+func (c *castSession) played(now time.Time) uint32 {
+	at := c.ct
+	if c.running {
+		at += now.Sub(c.ctAt).Seconds()
+	}
+	return c.from + uint32(at*tapRate)
 }
 
 // castStep is step for a Cast speaker: beats as the AirPlay path does, takes the speaker's messages,
@@ -441,6 +483,11 @@ func (e *engine) castBegin(now time.Time, h head) {
 func (e *engine) castStep(now time.Time, monoNow int64, h head) {
 	t := e.t
 	if e.c == nil {
+		if e.castIdle && t.status() != playPlaying { // let go while paused: connected again at Play
+			t.beat(monoNow, false, castConnecting)
+			return
+		}
+		e.castIdle = false
 		if now.Before(e.retryAt) {
 			t.beat(monoNow, false, castConnecting)
 			return
@@ -464,6 +511,9 @@ func (e *engine) castStep(now time.Time, monoNow int64, h head) {
 	case c.transport == "" && now.Sub(c.since) > castLaunch:
 		e.castLost(now, "its player didn't start")
 		return
+	case !c.loaded && t.status() != playPlaying && now.Sub(c.stopped) > castPark:
+		e.castRelease(now, true, true, "") // paused long: the link closed until Play
+		return
 	}
 	if c.up && now.Sub(c.pinged) >= castPing {
 		c.pinged = now
@@ -477,10 +527,11 @@ func (e *engine) castStep(now time.Time, monoNow int64, h head) {
 	}
 	play := t.status() == playPlaying && !h.dsd
 	if c.loaded {
-		_, _, fetched := c.st.state()
+		var fetched bool
+		c.from, fetched = c.st.state()
 		switch {
 		case !play:
-			e.castStop(h)
+			e.castStop(now, h)
 		case h.jumps != c.jumps:
 			c.jumps = h.jumps
 			e.castLoad(now, h.jumpSeq)
@@ -512,23 +563,26 @@ func (e *engine) castStep(now time.Time, monoNow int64, h head) {
 	if !c.started {
 		return
 	}
-	if v := t.volume(); v >= 0 && v != c.volume { // demo's -1: not the speaker's yet
+	if v := t.volume(); !c.given.IsZero() && (v == c.volume || now.Sub(c.given) > time.Second) {
+		c.given = time.Time{} // demo shows the speaker's level: the wheel goes on from it
+	}
+	if v := t.volume(); v >= 0 && v != c.volume && c.given.IsZero() { // demo's -1: not the speaker's yet
 		c.volume = v
-		c.c.send("receiver-0", nsReceiver, map[string]any{"type": "SET_VOLUME",
+		c.volAt = now
+		c.volReq = c.c.send("receiver-0", nsReceiver, map[string]any{"type": "SET_VOLUME",
 			"volume": map[string]any{"level": float64(clampVolume(int(v))) / 100}}, false)
 		e.levels[c.sp.Name] = clampVolume(int(v))
 		e.levelsChanged = true
 	}
 	if now.Sub(c.lastPos) >= positionEvery && !c.ctAt.IsZero() {
 		c.lastPos = now
-		at := c.ct
-		run := c.loaded && c.running
-		if run {
-			at += now.Sub(c.ctAt).Seconds()
+		if c.loaded {
+			id, pts := e.place(c.played(now))
+			t.position(pts, id, c.running, monoNow)
+		} else { // stopped: it stands where the speaker stopped
+			id, pts := e.place(c.paused)
+			t.position(pts, id, false, monoNow)
 		}
-		_, from, _ := c.st.state()
-		id, pts := e.place(from + uint32(at*tapRate))
-		t.position(pts, id, run, monoNow)
 	}
 }
 
@@ -538,34 +592,41 @@ func (e *engine) castStep(now time.Time, monoNow int64, h head) {
 // of our own, taking them by message, would lift it.
 func (e *engine) castLoad(now time.Time, from uint32) {
 	c := e.c
-	e.loads++
 	tags := readTrack(e.opt.track)
 	art := ""
 	if p := tags["path"]; strings.HasPrefix(p, "/") && e.opt.artFile != "" {
 		art = findArt(p, e.opt.artFile)
 	}
-	c.st.set(e.loads, from, art)
+	tok := c.st.set(true, from, art)
 	base := "http://" + net.JoinHostPort(c.c.localIP(), strconv.Itoa(c.st.port()))
 	meta := map[string]any{"metadataType": 3, "title": tags["title"], "artist": tags["artist"], "albumName": tags["album"]}
 	if art != "" {
-		meta["images"] = []any{map[string]any{"url": fmt.Sprintf("%s/art/%d", base, e.loads)}}
+		meta["images"] = []any{map[string]any{"url": base + "/art/" + tok}}
 	}
 	c.loadReq = c.c.send(c.transport, nsMedia, map[string]any{"type": "LOAD", "sessionId": c.session,
 		"autoplay": true, "currentTime": 0, "media": map[string]any{
-			"contentId": fmt.Sprintf("%s/%d.wav", base, e.loads), "contentType": "audio/wav",
+			"contentId": base + "/" + tok + ".wav", "contentType": "audio/wav",
 			"streamType": "LIVE", "metadata": meta}}, false)
-	c.loaded, c.loadAt, c.media = true, now, 0
+	c.loaded, c.loadAt, c.media, c.from = true, now, 0, from
 	c.ct, c.ctAt, c.running, c.buffering = 0, time.Time{}, false, time.Time{}
 }
 
-// castStop stops the speaker's player (the app and the connection kept) and ends the stream.
-func (e *engine) castStop(h head) {
+// castStop stops the speaker's player (the app and the connection kept) and ends the stream. Play
+// goes on from what the speaker last played, so what it held but hadn't played is heard then.
+func (e *engine) castStop(now time.Time, h head) {
 	c := e.c
 	if c.media != 0 {
 		c.c.send(c.transport, nsMedia, map[string]any{"type": "STOP", "mediaSessionId": c.media, "sessionId": c.session}, false)
 	}
-	c.st.set(0, 0, "")
-	c.loaded, c.running, c.paused, c.buffering = false, false, h.seq, time.Time{}
+	c.st.set(false, 0, "")
+	c.paused = c.from
+	if !c.ctAt.IsZero() {
+		c.paused = c.played(now)
+	}
+	if int32(h.seq-c.paused) < 0 {
+		c.paused = h.seq
+	}
+	c.loaded, c.running, c.buffering, c.stopped = false, false, time.Time{}, now
 }
 
 // castEvents takes the speaker's messages.
@@ -596,7 +657,7 @@ func (e *engine) castEvents(now time.Time, h head) {
 			c.st, c.up, c.since = st, true, now
 			c.c.send("receiver-0", nsConnection, map[string]any{"type": "CONNECT", "origin": map[string]any{}, "userAgent": "Q2 Pod"}, true)
 			c.c.send("receiver-0", nsReceiver, map[string]any{"type": "GET_STATUS"}, false)
-			c.c.send("receiver-0", nsReceiver, map[string]any{"type": "LAUNCH", "appId": castApp}, false)
+			c.launchReq = c.c.send("receiver-0", nsReceiver, map[string]any{"type": "LAUNCH", "appId": castApp}, false)
 			continue
 		}
 		var m struct {
@@ -612,15 +673,19 @@ func (e *engine) castEvents(now time.Time, h head) {
 		case nsHeartbeat + " PING":
 			c.c.send(ev.msg.src, nsHeartbeat, map[string]any{"type": "PONG"}, true)
 		case nsConnection + " CLOSE":
-			if ev.msg.src == "receiver-0" || ev.msg.src == c.transport {
+			if ev.msg.src == "receiver-0" {
 				e.castLost(now, "it closed the connection")
+				return
+			}
+			if ev.msg.src == c.transport { // its player ended: stopped on the speaker, or another app
+				e.castRelease(now, false, !c.loaded, c.sp.Name+" stopped")
 				return
 			}
 		case nsReceiver + " LAUNCH_ERROR":
 			e.castLost(now, "its player didn't start: "+m.Reason)
 			return
 		case nsReceiver + " RECEIVER_STATUS":
-			if !e.castReceiver(now, m.Status) {
+			if !e.castReceiver(now, m.RequestID, m.Status) {
 				return
 			}
 		case nsMedia + " LOAD_FAILED", nsMedia + " INVALID_REQUEST":
@@ -636,9 +701,10 @@ func (e *engine) castEvents(now time.Time, h head) {
 	}
 }
 
-// castReceiver takes a RECEIVER_STATUS: the speaker's volume the first time, and the launched
-// player's transport; false when the session ended.
-func (e *engine) castReceiver(now time.Time, raw json.RawMessage) bool {
+// castReceiver takes a RECEIVER_STATUS: the speaker's volume, and the player launched for us (only
+// the one answering our LAUNCH, never another sender's). Our player gone or replaced, the speaker is
+// let go. False when the session ended.
+func (e *engine) castReceiver(now time.Time, req int, raw json.RawMessage) bool {
 	c := e.c
 	var st struct {
 		Volume struct {
@@ -653,30 +719,44 @@ func (e *engine) castReceiver(now time.Time, raw json.RawMessage) bool {
 	if json.Unmarshal(raw, &st) != nil {
 		return true
 	}
-	if l := st.Volume.Level; l != nil && !c.levelSeen && !c.started {
-		c.levelSeen = true
-		c.volume = int32(clampVolume(int(math.Round(*l * 100))))
-		e.t.setLevel(int(c.volume))
-	}
-	for _, a := range st.Applications {
-		if a.AppID == castApp && a.TransportID != "" {
-			if a.TransportID != c.transport {
-				c.transport, c.session = a.TransportID, a.SessionID
-				c.c.send(c.transport, nsConnection, map[string]any{"type": "CONNECT", "origin": map[string]any{}, "userAgent": "Q2 Pod"}, true)
-				c.loaded = false
-			}
-			return true
+	if l := st.Volume.Level; l != nil {
+		v := int32(clampVolume(int(math.Round(*l * 100))))
+		switch {
+		case !c.started && !c.levelSeen: // its own volume, given to demo as the speaker starts
+			c.levelSeen = true
+			c.volume, c.echo = v, v
+			e.t.setLevel(int(v))
+		case !c.started:
+		case (req != 0 && req == c.volReq) || now.Sub(c.volAt) < time.Second: // ours, as the speaker rounds it
+			c.echo = v
+		case v != c.volume && v != c.echo: // set on the speaker itself: the Q2 shows it, sends nothing
+			c.volume, c.echo, c.given = v, v, now
+			e.t.setLevel(int(v))
+			e.levels[c.sp.Name] = int(v)
+			e.levelsChanged = true
 		}
 	}
-	if c.transport != "" {
-		e.castLost(now, "another app took the speaker")
+	ours := false
+	for _, a := range st.Applications {
+		if a.AppID != castApp || a.TransportID == "" {
+			continue
+		}
+		if c.transport == "" && c.launchReq != 0 && (req == c.launchReq || req == 0) {
+			c.transport, c.session = a.TransportID, a.SessionID
+			c.c.send(c.transport, nsConnection, map[string]any{"type": "CONNECT", "origin": map[string]any{}, "userAgent": "Q2 Pod"}, true)
+		}
+		ours = ours || (a.TransportID == c.transport && a.SessionID == c.session)
+	}
+	if c.transport != "" && !ours {
+		e.castRelease(now, false, !c.loaded, "Another app is playing on "+c.sp.Name)
 		return false
 	}
 	return true
 }
 
 // castMedia takes a MEDIA_STATUS about the standing LOAD (its reply names the request, later ones its
-// media session); others, an earlier LOAD's, are left. False when the session ended.
+// media session); others, an earlier LOAD's, are left. Paused or stopped on the speaker, the speaker is
+// let go. False when the session ended.
 func (e *engine) castMedia(now time.Time, h head, req int, raw json.RawMessage) bool {
 	c := e.c
 	var sts []struct {
@@ -704,18 +784,47 @@ func (e *engine) castMedia(now time.Time, h head, req int, raw json.RawMessage) 
 			} else if c.buffering.IsZero() {
 				c.buffering = now
 			}
+		case "PAUSED":
+			e.castRelease(now, true, false, c.sp.Name+" stopped")
+			return false
 		case "IDLE":
-			if s.IdleReason == "ERROR" {
+			switch s.IdleReason {
+			case "ERROR":
 				e.castLost(now, "it couldn't play the audio")
 				return false
-			}
-			if s.IdleReason == "FINISHED" { // the stream ended under it: a new one at the next step
+			case "FINISHED": // the stream ended under it: a new one at the next step
 				e.note(now, "the audio reached "+c.sp.Name+" too late (Wi-Fi)")
-				e.castStop(h)
+				e.castStop(now, h)
+			default: // stopped on the speaker ("Hey Google, stop")
+				c.loaded = false
+				e.castRelease(now, true, false, c.sp.Name+" stopped")
+				return false
 			}
 		}
 	}
 	return true
+}
+
+// castRelease ends the session without trying again: the speaker stopped or paused on its own side,
+// another app took it, or the Q2 paused long. ours: our player is still there, so it's stopped too.
+// park: the Q2 is paused, so the speaker is connected again at Play, nothing noted; else it is let go
+// as "This Q2" does, why on the page. Either way the Q2 plays aloud again (paused, if nothing is
+// connected, as Q2 Pod pauses it when a speaker is let go).
+func (e *engine) castRelease(now time.Time, ours, park bool, why string) {
+	c := e.c
+	if !ours {
+		c.session, c.loaded = "", false
+	}
+	c.letGo()
+	e.c = nil
+	e.t.stop()
+	if park {
+		e.castIdle = true
+		e.status = c.sp.Name + ": connects again at Play"
+		return
+	}
+	e.want = nil
+	e.status = why
 }
 
 // castLost: the connection to the speaker ended, or its start failed: the Q2 aloud again at once,
