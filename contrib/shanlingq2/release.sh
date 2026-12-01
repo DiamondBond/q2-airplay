@@ -24,7 +24,8 @@ cp target/shanlingq2/q2-airplay-*.zip "$r/"
 (cd "$r" && sha256sum q2-airplay-*.zip > SHA256SUMS)
 {
     echo "AirPlay for Q2 Pod: what the Q2 plays, on an AirPlay speaker (Sonos, HomePod, Apple TV, AirPlay 1"
-    echo "speakers), chosen on Now Playing's ⋯ page. Needs a Q2 Pod build with AirPlay. See README.md."
+    echo "speakers) or a Google Cast speaker or group (Chromecast, Google Home and Nest speakers), chosen on"
+    echo "Now Playing's ⋯ page. Needs a Q2 Pod build with AirPlay. See README.md."
     echo
     echo "Install: **Library → App Store → AirPlay**, or unzip to the card's root with the Q2 off."
     echo

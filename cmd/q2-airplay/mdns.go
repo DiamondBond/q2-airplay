@@ -6,13 +6,15 @@ import (
 	"math/rand"
 	"net"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
 // AirPlay speakers on the Wi-Fi, by DNS-SD over multicast DNS (RFC 6762, 6763): _airplay._tcp
-// (AirPlay 2, and AirPlay 1 speakers that advertise it too) and _raop._tcp (AirPlay 1). Queries go
+// (AirPlay 2, and AirPlay 1 speakers that advertise it too) and _raop._tcp (AirPlay 1); and Google
+// Cast speakers and groups, _googlecast._tcp, each its own row (TXT fn its name, md its model). Queries go
 // from an ephemeral port, so responders answer by unicast to it (RFC 6762 6.7) and the Q2's own
 // responder (stock's AirPlay receiver) keeps port 5353. A speaker is the merge of its two services.
 
@@ -44,9 +46,16 @@ type speaker struct {
 	RaopTXT  map[string]string
 	Model    string
 	AirPlay2 bool // an _airplay._tcp service
+	Cast     bool // a _googlecast._tcp service: Port is its CASTV2 port
 }
 
-func (s speaker) key() string { return s.Name + "@" + s.IP }
+// key names the speaker; a Cast one by its port too, as a group shares its leader's address.
+func (s speaker) key() string {
+	if s.Cast {
+		return s.Name + "@" + net.JoinHostPort(s.IP, strconv.Itoa(s.Port))
+	}
+	return s.Name + "@" + s.IP
+}
 
 type browser struct {
 	mu       sync.Mutex
@@ -69,7 +78,7 @@ func newBrowser() (*browser, error) {
 
 // query asks for the speakers, and for the records a service still lacks.
 func (b *browser) query() {
-	qs := []question{{airplayType, dnsPTR}, {raopType, dnsPTR}}
+	qs := []question{{airplayType, dnsPTR}, {raopType, dnsPTR}, {castType, dnsPTR}}
 	b.mu.Lock()
 	for _, s := range b.services {
 		if s.target == "" || s.txt == nil {
@@ -118,7 +127,7 @@ func (b *browser) take(rrs []record, now time.Time) {
 		name := strings.ToLower(r.name)
 		switch r.typ {
 		case dnsPTR:
-			if name != airplayType && name != raopType {
+			if name != airplayType && name != raopType && name != castType {
 				continue
 			}
 			if r.ttl == 0 {
@@ -186,6 +195,16 @@ func (b *browser) speakers(now time.Time) []speaker {
 		if ip == nil || s.port == 0 || s.txt == nil || b.self[ip.String()] {
 			continue
 		}
+		if strings.HasSuffix(k, "."+castType) {
+			txt := txtMap(s.txt)
+			name := txt["fn"]
+			if name == "" {
+				name = strings.TrimSuffix(s.instance, "."+castType)
+			}
+			byIP["cast/"+net.JoinHostPort(ip.String(), strconv.Itoa(s.port))] = &speaker{Name: name, IP: ip.String(),
+				Port: s.port, Model: txt["md"], Cast: true}
+			continue
+		}
 		airplay := strings.HasSuffix(k, "."+airplayType)
 		name := instanceName(s.instance, airplay)
 		sp := byIP[ip.String()+"/"+strings.ToLower(name)]
@@ -219,7 +238,10 @@ func (b *browser) speakers(now time.Time) []speaker {
 		if a != c {
 			return a < c
 		}
-		return out[i].IP < out[j].IP
+		if out[i].IP != out[j].IP {
+			return out[i].IP < out[j].IP
+		}
+		return out[i].key() < out[j].key()
 	})
 	return out
 }

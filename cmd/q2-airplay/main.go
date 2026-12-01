@@ -3,7 +3,8 @@
 // button opens. Q2 Pod's hciplayer filter hands it the audio (tap.go); cliairplay, Music Assistant's
 // AirPlay sender built for the Q2, sends it on (sender.go); the speaker plays it a moment behind the
 // Q2, whose own output is silent meanwhile (cast.go). It runs from the card's .airplay folder, copied
-// to /tmp first, so the card is never kept busy, and draws its page over Q2SPOT/1.
+// to /tmp first, so the card is never kept busy, and draws its page over Q2SPOT/1. It plays on Google
+// Cast speakers and groups too (googlecast.go).
 package main
 
 import (
@@ -26,7 +27,7 @@ import (
 	"github.com/group-a-study/q2-airplay/internal/q2spot"
 )
 
-const version = "q2-v1.7"
+const version = "q2-v1.8"
 
 const appNice, senderNice = -5, -8 // the app's and cliairplay's (its PTP and sends keep time)
 
@@ -255,6 +256,12 @@ func (a *app) menu(now time.Time) q2spot.Reply {
 	speakers := a.br.speakers(now)
 	for _, sp := range speakers {
 		sub := maker(sp.Model + " " + sp.TXT)
+		if sp.Cast {
+			sub = sp.Model
+			if sub == "" {
+				sub = "Google Cast"
+			}
+		}
 		if sp.key() == chosen {
 			sub = "✓ Connecting…"
 			if playing {
@@ -267,7 +274,7 @@ func (a *app) menu(now time.Time) q2spot.Reply {
 		a.mu.Lock()
 		looking := now.Sub(a.opened) < lookBurst
 		a.mu.Unlock()
-		t := "No AirPlay speakers on this Wi-Fi"
+		t := "No speakers on this Wi-Fi"
 		if looking {
 			t = "Looking for speakers…"
 		}
@@ -275,7 +282,7 @@ func (a *app) menu(now time.Time) q2spot.Reply {
 	}
 	d := float64(a.delay()) / 1000
 	rows = append(rows, q2spot.Row{Kind: "action", URI: "delay", Title: fmt.Sprintf("Delay: %g s", d),
-		Subtitle: "How far behind the Q2 the speaker plays; more rides out weak Wi-Fi"})
+		Subtitle: "For AirPlay speakers: how far behind the Q2 they play; more rides out weak Wi-Fi"})
 	return q2spot.Reply{Message: "refresh", Rows: rows}
 }
 

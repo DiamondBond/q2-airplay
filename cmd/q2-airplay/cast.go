@@ -111,6 +111,9 @@ type engine struct {
 	trouble   string
 	troubleAt time.Time
 	troubles  int
+
+	c     *castSession // a Cast speaker's (googlecast.go)
+	loads int          // Cast LOADs made: each stream's path
 }
 
 // note records a dropout's cause for the page.
@@ -187,11 +190,11 @@ func (e *engine) choose(sp *speaker) {
 	e.retryAt = time.Time{}
 	e.compat = false
 	e.troubles, e.trouble = 0, ""
-	if e.s != nil && (sp == nil || sp.key() != e.s.sp.key()) {
+	if (e.s != nil && (sp == nil || sp.key() != e.s.sp.key())) || (e.c != nil && (sp == nil || sp.key() != e.c.sp.key())) {
 		e.end("")
 	}
 	e.asked = nil
-	if sp != nil { // the speaker's own volume, asked aside so nothing waits on it
+	if sp != nil && !sp.Cast { // the speaker's own volume, asked aside so nothing waits on it
 		ask := &levelAsk{key: sp.key(), done: make(chan struct{})}
 		e.asked = ask
 		go func(sp speaker) {
@@ -215,7 +218,7 @@ func (e *engine) state() (key, line string, playing bool) {
 	if e.want == nil {
 		return "", e.status, false
 	}
-	return e.want.key(), e.status, e.s != nil && e.s.started
+	return e.want.key(), e.status, (e.s != nil && e.s.started) || (e.c != nil && e.c.started)
 }
 
 func (e *engine) active() bool {
@@ -266,6 +269,10 @@ func (e *engine) end(why string) {
 	if e.s != nil {
 		e.s.snd.stop()
 		e.s = nil
+	}
+	if e.c != nil {
+		e.c.letGo()
+		e.c = nil
 	}
 	e.t.stop()
 	if why != "" {
@@ -345,6 +352,10 @@ func (e *engine) step(now time.Time) {
 	h := t.head()
 	e.see(h)
 	if e.want == nil {
+		return
+	}
+	if e.want.Cast {
+		e.castStep(now, monoNow, h)
 		return
 	}
 	s := e.s
