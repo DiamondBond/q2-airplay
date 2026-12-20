@@ -1,3 +1,4 @@
 name=AirPlay
 hidden=1
 root=1
+relocatable=1
